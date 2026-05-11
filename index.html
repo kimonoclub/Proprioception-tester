@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>固有受容感覚計測アプリ</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <style>
+        body { font-family: sans-serif; margin: 0; background-color: #f0f2f5; display: flex; flex-direction: column; align-items: center; }
+        #header { width: 100%; background: #333; color: white; padding: 10px 0; text-align: center; }
+        #main-container { display: flex; gap: 20px; padding: 20px; flex-wrap: wrap; justify-content: center; }
+        
+        #video-section { position: relative; background: #000; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }
+        #webcam { transform: scaleX(-1); width: 640px; height: 480px; }
+        #output_canvas { position: absolute; left: 0; top: 0; transform: scaleX(-1); width: 640px; height: 480px; }
+        
+        #ui-section { width: 320px; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+        #distance-display { font-size: 2.5rem; font-weight: bold; color: #e74c3c; text-align: center; margin: 20px 0; border: 2px solid #eee; padding: 10px; border-radius: 8px; }
+        
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: center; }
+        th { background-color: #f8f9fa; }
+        
+        .btn { width: 100%; padding: 15px; font-size: 1.2rem; cursor: pointer; border: none; border-radius: 5px; margin-bottom: 10px; transition: 0.2s; }
+        .btn-capture { background-color: #2ecc71; color: white; }
+        .btn-capture:hover { background-color: #27ae60; }
+        .btn-reset { background-color: #95a5a6; color: white; }
+        #status { font-size: 0.9rem; color: #666; margin-top: 10px; text-align: center; }
+    </style>
+</head>
+<body>
+
+<div id="header">
+    <h1>固有受容感覚計測ツール</h1>
+</div>
+
+<div id="main-container">
+    <div id="video-section">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="output_canvas"></canvas>
+    </div>
+
+    <div id="ui-section">
+        <div id="status">カメラを起動中...</div>
+        <div id="distance-display"><span id="live-dist">---</span> mm</div>
+        
+        <button class="btn btn-capture" onclick="captureDistance()" id="capture-btn">計測を確定 (Spaceキー)</button>
+        <button class="btn btn-reset" onclick="resetExperiment()">リセット</button>
+
+        <h3>試行履歴 (全5回)</h3>
+        <table id="history-table">
+            <thead>
+                <tr>
+                    <th>試行</th>
+                    <th>ズレ (mm)</th>
+                </tr>
+            </thead>
+            <tbody id="history-body">
+                </tbody>
+        </table>
+        <div id="stats-area" style="margin-top: 15px; font-weight: bold;"></div>
+    </div>
+</div>
+
+<script>
+    const videoElement = document.getElementById('webcam');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const liveDistElem = document.getElementById('live-dist');
+    const historyBody = document.getElementById('history-body');
+    const statsArea = document.getElementById('stats-area');
+
+    let currentDistance = 0;
+    let results = [];
+    let pixelToMmScale = 1;
+
+    // 日本人の平均瞳孔間距離 (64mm) を基準とした簡易キャリブレーション
+    const STANDARD_IPD_MM = 64;
+
+    // MediaPipe Hands 設定
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+
+    // MediaPipe Face Mesh 設定
+    const faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+    faceMesh.setOptions({ maxNumFaceMeshes: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+
+    let handResults = null;
+    let faceResults = null;
+
+    hands.onResults((res) => { handResults = res; drawAll(); });
+    faceMesh.onResults((res) => { faceResults = res; drawAll(); });
+
+    function drawAll() {
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+        let noseTip = null;
+        let indexTip = null;
+        let ipdPixels = null;
+
+        // 顔の処理（鼻先と瞳孔間距離）
+        if (faceResults && faceResults.multiFaceLandmarks && faceResults.multiFaceLandmarks.length > 0) {
+            const landmarks = faceResults.multiFaceLandmarks[0];
+            noseTip = landmarks[1]; // 鼻先
+            
+            // 瞳孔間距離 (Landmark 468 & 473 付近) を簡易的に計算
+            const leftEye = landmarks[468];
+            const rightEye = landmarks[473];
+            ipdPixels = Math.sqrt(Math.pow(leftEye.x - rightEye.x, 2) + Math.pow(leftEye.y - rightEye.y, 2)) * canvasElement.width;
+            
+            // 1mmあたりのピクセル数を更新
+            pixelToMmScale = STANDARD_IPD_MM / ipdPixels;
+
+            canvasCtx.fillStyle = "#3498db";
+            canvasCtx.beginPath();
+            canvasCtx.arc(noseTip.x * canvasElement.width, noseTip.y * canvasElement.height, 5, 0, 2 * Math.PI);
+            canvasCtx.fill();
+        }
+
+        // 手の処理（人差し指先）
+        if (handResults && handResults.multiHandLandmarks && handResults.multiHandLandmarks.length > 0) {
+            indexTip = handResults.multiHandLandmarks[0][8]; // 人差し指先
+            
+            canvasCtx.fillStyle = "#2ecc71";
+            canvasCtx.beginPath();
+            canvasCtx.arc(indexTip.x * canvasElement.width, indexTip.y * canvasElement.height, 5, 0, 2 * Math.PI);
+            canvasCtx.fill();
+        }
+
+        // 距離の算出
+        if (noseTip && indexTip) {
+            const dx = (noseTip.x - indexTip.x) * canvasElement.width;
+            const dy = (noseTip.y - indexTip.y) * canvasElement.height;
+            const dz = (noseTip.z - indexTip.z) * canvasElement.width; // 深度も考慮
+            
+            const distPx = Math.sqrt(dx*dx + dy*dy + dz*dz);
+            currentDistance = (distPx * pixelToMmScale).toFixed(1);
+            liveDistElem.innerText = currentDistance;
+
+            // 線を引く
+            canvasCtx.strokeStyle = "rgba(255, 255, 255, 0.5)";
+            canvasCtx.setLineDash([5, 5]);
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(noseTip.x * canvasElement.width, noseTip.y * canvasElement.height);
+            canvasCtx.lineTo(indexTip.x * canvasElement.width, indexTip.y * canvasElement.height);
+            canvasCtx.stroke();
+            document.getElementById('status').innerText = "検知中：スペースキーで確定";
+        } else {
+            liveDistElem.innerText = "---";
+            document.getElementById('status').innerText = "鼻と人差し指をカメラに映してください";
+        }
+        canvasCtx.restore();
+    }
+
+    function captureDistance() {
+        if (results.length >= 5) {
+            alert("5回の試行が完了しました。リセットしてください。");
+            return;
+        }
+        if (liveDistElem.innerText === "---") return;
+
+        results.push(parseFloat(currentDistance));
+        updateHistory();
+    }
+
+    function updateHistory() {
+        historyBody.innerHTML = "";
+        results.forEach((res, i) => {
+            const row = `<tr><td>${i+1}</td><td>${res}</td></tr>`;
+            historyBody.innerHTML += row;
+        });
+
+        if (results.length === 5) {
+            const sum = results.reduce((a, b) => a + b, 0);
+            const avg = (sum / 5).toFixed(1);
+            statsArea.innerText = `平均誤差: ${avg} mm`;
+        }
+    }
+
+    function resetExperiment() {
+        results = [];
+        historyBody.innerHTML = "";
+        statsArea.innerText = "";
+        alert("データをリセットしました。");
+    }
+
+    // スペースキーでのキャプチャ対応
+    window.addEventListener('keydown', (e) => {
+        if (e.code === 'Space') {
+            e.preventDefault();
+            captureDistance();
+        }
+    });
+
+    // カメラセットアップ
+    const camera = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({image: videoElement});
+            await faceMesh.send({image: videoElement});
+        },
+        width: 640,
+        height: 480
+    });
+    camera.start();
+
+    // キャンバスのリサイズ対応
+    canvasElement.width = 640;
+    canvasElement.height = 480;
+
+</script>
+</body>
+</html>
